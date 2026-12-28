@@ -153,6 +153,18 @@
           Object.assign(ov.style, { position: 'absolute', inset: '0', pointerEvents: 'none', borderRadius: o.frame === 'ellipse' || o.kind === 'ellipse' ? '50%' : (o.radius || 0) + 'pt',
             boxShadow: `inset ${n(s.x, 3)}pt ${n(s.y, 3)}pt ${n(s.blur, 6)}pt ${rgba(s.color || '#000000', n(s.opacity, 0.45))}` });
           el.append(ov);
+        } else if (s.shapeOnly && o.type === 'text' && el.querySelector('.ps-compound')) {   // drawn with its border
+        } else if (s.shapeOnly && o.type === 'text' && o.stroke && o.strokeWidth) {
+          // Imported from Publisher: an unfilled box casts the shadow of its outline, not of the words in it
+          const ov = document.createElement('div');
+          ov.className = 'ps-fx-line';
+          Object.assign(ov.style, { position: 'absolute', inset: '0', pointerEvents: 'none', transform: `translate(${n(s.x, 3)}pt, ${n(s.y, 3)}pt)`,
+            outline: el.style.outline.replace(o.stroke, rgba(s.color || '#000000', n(s.opacity, 0.4))), outlineOffset: el.style.outlineOffset });
+          ov.style.outlineColor = rgba(s.color || '#000000', n(s.opacity, 0.4));
+          el.prepend(ov);
+        } else if (s.shapeOnly && o.type === 'shape' && el.querySelector('svg')) {
+          const sv = el.querySelector('svg');
+          sv.style.filter = `drop-shadow(${n(s.x, 3)}pt ${n(s.y, 3)}pt ${n(s.blur, 4)}pt ${rgba(s.color || '#000000', n(s.opacity, 0.4))})`; sv.style.overflow = 'visible';
         } else {
           filters.push(`drop-shadow(${n(s.x, 3)}pt ${n(s.y, 3)}pt ${n(s.blur, 4)}pt ${rgba(s.color || '#000000', n(s.opacity, 0.4))})`);
         }
@@ -347,5 +359,167 @@
     if (o.type === 'image' && e.shadow) return true;
     if (o.type === 'shape' && (o.fillGradient || o.fillImage)) return true;
     return false;
+  };
+})();
+
+// WordArt imported from .pub files: text bent to Publisher's preset shapes (Office shape types 136-175), with its outline,
+// gradient, shadow and 3-D depth. The text stays text (drawn many times through small clipped, sheared windows), so it
+// prints as sharply as any other text and uses whatever fonts the computer has.
+(() => {
+  const PS = window.PS;
+  const WA = (window.WordArt = {});
+  const B = (a, b, c, d) => (u) => { const v = 1 - u; return a * v * v * v + 3 * b * u * v * v + 3 * c * u * u * v + d * u * u * u; };
+  const L = (...p) => (u) => { const k = Math.min(p.length - 2, Math.floor(u * (p.length - 1))), t = u * (p.length - 1) - k; return p[k] + (p[k + 1] - p[k]) * t; };
+  const arc = (u) => Math.sqrt(Math.max(0, 1 - (2 * u - 1) ** 2));
+  const twice = (f) => (u) => (u < 0.5 ? f(u * 2) : f(u * 2 - 1));
+  // adjust handle when the file doesn't give one (in 1/21600ths of the shape)
+  const DEF = { 137: 4800, 138: 10800, 139: 10800, 140: 5400, 141: 16200, 152: 9931, 153: 9931, 154: 9600, 155: 9600, 156: 2809, 157: 2809, 158: 1404, 159: 1404, 160: 2945, 161: 4000,
+    162: 14700, 163: 6000, 164: 6900, 165: 12600, 168: 7200, 169: 7200, 170: 7200, 171: 7200, 172: 12000, 173: 9600, 174: 14400, 175: 7200 };
+  /** Top and bottom edge of the text (0 = top of the box, 1 = bottom) at each point across, for the presets made of two edges. */
+  WA.edges = (t, adj) => {
+    const a = (adj == null ? (DEF[t] || 0) : adj) / 21600;
+    const f = [];
+    switch (t) {
+      case 137: f.push(L(a, 0, 0, a), L(1 - a, 1, 1, 1 - a)); break;
+      case 138: f.push(L(a, 0, a), L(1, 1)); break;
+      case 139: f.push(L(0, 0), L(a, 1, a)); break;
+      case 140: f.push(L(a, 0, a), L(1, 1 - a, 1)); break;
+      case 141: f.push(L(0, 1 - a, 0), L(a, 1, a)); break;
+      case 152: f.push(B(a, a * 1.25, a * 0.75, 0), B(1 - a * 0.375, 1 + a * 0.125, 1 + a * 0.125, 1 - a * 0.375)); break;
+      case 153: f.push(B(0, a * 0.75, a * 1.25, a), B(1 - a * 0.375, 1 + a * 0.125, 1 + a * 0.125, 1 - a * 0.375)); break;
+      case 154: f.push(L((1 - a) / 4, 0), L(1, a)); break;
+      case 155: f.push(L(0, (1 - a) / 4), L(a, 1)); break;
+      case 156: case 157: { const k = a * 10 / 3, s = t === 156 ? 1 : -1; f.push(B(a, a - k * s, a + k * s, a), B(1 - a, 1 - a - k * s, 1 - a + k * s, 1 - a)); break; }
+      case 158: case 159: { const k = a * 10 / 3, s = t === 158 ? 1 : -1; f.push(twice(B(a, a - k * s, a + k * s, a)), twice(B(1 - a, 1 - a - k * s, 1 - a + k * s, 1 - a))); break; }
+      case 160: f.push(B(a, -a / 3, -a / 3, a), B(1 - a, 1 + a / 3, 1 + a / 3, 1 - a)); break;
+      case 161: f.push(B(0, a * 4 / 3, a * 4 / 3, 0), B(1, 1 - a * 4 / 3, 1 - a * 4 / 3, 1)); break;
+      case 162: { const c = a + (1 - a) * 4 / 3; f.push(L(0, 0), B(a, c, c, a)); break; }
+      case 163: { const c = 1 - (1 - a) * 4 / 3; f.push(L(0, 0), B(1, c, c, 1)); break; }
+      case 164: f.push(B(a, -a / 3, -a / 3, a), L(1, 1)); break;
+      case 165: f.push(B(0, a * 4 / 3, a * 4 / 3, 0), L(1, 1)); break;
+      case 168: f.push(L(0, a), L(1, 1 - a)); break;
+      case 169: f.push(L(a, 0), L(1 - a, 1)); break;
+      case 172: f.push(L(a, 0), L(1, 1 - a)); break;
+      case 173: f.push(L(0, 1 - a), L(a, 1)); break;
+      case 174: { const k = 1 - a; f.push((u) => k * (1 - arc(u)), (u) => 1 - k * arc(u)); break; }
+      case 175: f.push((u) => a * arc(u), (u) => 1 - a + a * arc(u)); break;
+      default: f.push(L(0, 0), L(1, 1));
+    }
+    return f;
+  };
+  /** Where a point of the flat text block (u across, v down, both 0-1) goes in the box (0-w, 0-h). */
+  WA.map = (wa, w, h) => {
+    const t = wa.preset, adj = wa.adj || [];
+    if (t >= 148 && t <= 151) {   // fanned out between two circles
+      const deg = adj[0] != null ? adj[0] / 65536 : t === 149 ? 0 : t === 150 ? -179 : 180;
+      const inner = Math.min(0.95, Math.max(0.02, (adj[1] != null ? adj[1] : 5400) / 10800));
+      const half = t === 148 || t === 149;
+      const cx = w / 2, cy = t === 148 ? h : t === 149 ? 0 : h / 2, rx = w / 2, ry = half ? h : h / 2;
+      let a0, a1;
+      if (t === 148) { a0 = deg; a1 = 540 - deg; } else if (t === 149) { a0 = 180 - deg; a1 = deg; } else { a0 = ((deg % 360) + 360) % 360; a1 = 720 - a0; if (a1 - a0 > 360) a1 -= 360; if (a1 <= a0) a1 += 360; }
+      return (u, v) => { const g = (a0 + (a1 - a0) * u) * Math.PI / 180, r = t === 149 ? inner + (1 - inner) * v : 1 - (1 - inner) * v; return [cx + rx * r * Math.cos(g), cy + ry * r * Math.sin(g)]; };
+    }
+    if (t === 170 || t === 171) {
+      const a = (adj[0] != null ? adj[0] : 7200) / 21600;
+      return (u, v) => { const k = t === 170 ? a * (1 - v) : a * v; return [w * (k + (1 - 2 * k) * u), h * v]; };
+    }
+    const [top, bot] = WA.edges(t, adj[0]);
+    return (u, v) => { const y0 = top(u); return [w * u, h * (y0 + (bot(u) - y0) * v)]; };
+  };
+
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  let ctx = null;
+  const shade = (hex, k) => { const m = /^#?([0-9a-f]{6})/i.exec(hex || ''); if (!m) return hex; const n = parseInt(m[1], 16); return '#' + [n >> 16, (n >> 8) & 255, n & 255].map(c => Math.max(0, Math.min(255, Math.round(c * k))).toString(16).padStart(2, '0')).join(''); };
+
+  /** The WordArt as SVG markup for an object of o.w x o.h points, or null if there is nothing to draw. */
+  WA.svg = (o) => {
+    const wa = o.wordArt, w = Math.max(1, o.w), h = Math.max(1, o.h);
+    const lines = String(wa.text || '').split(/\r\n|\r|\n|\u000b/);
+    while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+    while (lines.length > 1 && !lines[0].trim()) lines.shift();
+    if (!lines.some(t => t.trim())) return null;
+    const id = 'wa' + String(o.id).replace(/[^a-z0-9]/gi, '');
+    const bold = !!(wa.flags & 0x20), italic = !!(wa.flags & 0x10);
+    const family = PS.fontStack ? PS.fontStack(wa.font || 'Arial') : (wa.font || 'Arial');
+    ctx = ctx || document.createElement('canvas').getContext('2d');
+    ctx.font = `${italic ? 'italic ' : ''}${bold ? 'bold ' : ''}100px ${family}`;
+    const LH = (() => { const m = ctx.measureText('Hg'); return (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) || 120; })();
+    // Publisher stretches the ink of the whole block to fill the box, and every line to the full width
+    const ms = lines.map(t => { const m = ctx.measureText(t.trim() || ' '); return { l: -m.actualBoundingBoxLeft, r: m.actualBoundingBoxRight, a: m.actualBoundingBoxAscent, d: m.actualBoundingBoxDescent, w: m.width }; });
+    let yTop = Infinity, yBot = -Infinity;
+    ms.forEach((m, i) => { if (!lines[i].trim()) return; yTop = Math.min(yTop, i * LH - m.a); yBot = Math.max(yBot, i * LH + m.d); });
+    const sy = h / Math.max(1, yBot - yTop);
+    const fontAttr = `font-family="${esc(family)}" font-size="100"${bold ? ' font-weight="bold"' : ''}${italic ? ' font-style="italic"' : ''} style="white-space:pre"`;
+    const mats = [];   // each line's own matrix, so a gradient over the whole piece can be undone back into it
+    const flat = lines.map((t, i) => {
+      if (!t.trim()) return '';
+      const m = ms[i], sx = w / Math.max(1, m.r - m.l);
+      mats[i] = [sx, sy, -m.l * sx, (i * LH - yTop) * sy];
+      return `<g transform="matrix(${sx.toFixed(5)} 0 0 ${sy.toFixed(5)} ${(-m.l * sx).toFixed(3)} ${((i * LH - yTop) * sy).toFixed(3)})"><text FILL${i} ${fontAttr} stroke-width="STROKE${i}">${esc(t.trim())}</text></g>`;
+    });
+    const flatFor = (sw, paintId) => flat.map((g, i) => { const m = ms[i], sx = w / Math.max(1, m.r - m.l); return g.replace('FILL' + i, paintId ? `fill="url(#${paintId}${i})"` : '').replace('STROKE' + i, (sw / Math.sqrt(sx * sy)).toFixed(3)); }).join('');
+
+    const F0 = WA.map(wa, w, h);
+    const d3 = wa.d3;
+    // 3-D: turn the flat text a little and look at it from Publisher's viewpoint. z grows away from the reader.
+    const project = (p, depth) => {
+      if (!d3) return p;
+      let [x, y] = p, z = depth;
+      const cx = w / 2, cy = h / 2;
+      if (d3.rotY) { const g = d3.rotY * Math.PI / 180, dx = x - cx; x = cx + dx * Math.cos(g) + z * Math.sin(g); z = -dx * Math.sin(g) + z * Math.cos(g); }
+      if (d3.rotX) { const g = d3.rotX * Math.PI / 180, dy = y - cy; y = cy + dy * Math.cos(g) + z * Math.sin(g); z = -dy * Math.sin(g) + z * Math.cos(g); }
+      if (d3.parallel) { const g = d3.skewAngle * Math.PI / 180, k = d3.skewAmount; return [x + z * k * Math.cos(g), y + z * k * Math.sin(g)]; }
+      const vx = cx + d3.originX * w + d3.viewX, vy = cy + d3.originY * h + d3.viewY, s = d3.viewZ / Math.max(1, d3.viewZ + z);
+      return [vx + (x - vx) * s, vy + (y - vy) * s];
+    };
+    const curved = (wa.preset >= 148 && wa.preset <= 151);
+    const straight = (wa.preset === 136 || wa.preset === 172 || wa.preset === 173) && !(d3 && !d3.parallel);
+    const cols = straight ? 1 : curved ? 96 : 48, rows = curved ? 4 : (wa.preset === 170 || wa.preset === 171 || (d3 && !d3.parallel)) ? 10 : 1;
+    const clips = [], cells = [];
+    const ov = 0.35;   // neighbouring windows overlap a hair so no seams show
+    for (let c = 0; c < cols; c++) for (let r = 0; r < rows; r++) {
+      // room around the outer edge for the outline
+      const x0 = c === 0 ? -w * 0.1 : w * c / cols - ov, x1 = c === cols - 1 ? w * 1.1 : w * (c + 1) / cols + ov;
+      const y0 = r === 0 ? -h * 0.2 : h * r / rows - ov, y1 = r === rows - 1 ? h * 1.2 : h * (r + 1) / rows + ov;
+      if (cols > 1 || rows > 1) clips.push(`<clipPath id="${id}c${c}_${r}"><rect x="${x0.toFixed(2)}" y="${y0.toFixed(2)}" width="${(x1 - x0).toFixed(2)}" height="${(y1 - y0).toFixed(2)}"/></clipPath>`);
+      cells.push([(c + 0.5) / cols, (r + 0.5) / rows, 0.5 / cols, 0.5 / rows, `${c}_${r}`]);
+    }
+    const warped = (ref, depth) => cells.map(([u, v, du, dv, key]) => {
+      const G = (a, b) => project(F0(a, b), depth);
+      const l = G(u - du, v), rr = G(u + du, v), t = G(u, v - dv), b = G(u, v + dv), m = G(u, v);
+      const ax = (rr[0] - l[0]) / (2 * du * w), ay = (rr[1] - l[1]) / (2 * du * w), bx = (b[0] - t[0]) / (2 * dv * h), by = (b[1] - t[1]) / (2 * dv * h);
+      const e = m[0] - ax * u * w - bx * v * h, f = m[1] - ay * u * w - by * v * h;
+      const use = `<use href="#${ref}"/>`;
+      return `<g transform="matrix(${[ax, ay, bx, by].map(n => n.toFixed(5)).join(' ')} ${e.toFixed(3)} ${f.toFixed(3)})">${cols > 1 || rows > 1 ? `<g clip-path="url(#${id}c${key})">${use}</g>` : use}</g>`;
+    }).join('');
+
+    const light = d3 ? d3.light : 1;
+    const fill = o.fill || (o.fillGradient ? '#000000' : 'none');
+    const sw = o.stroke ? (o.strokeWidth || 0) : 0;
+    let defs = clips.join(''), paint = shade(fill, light);
+    const g = o.fillGradient;
+    if (g && g.stops && g.stops.length > 1) {
+      const st = g.stops.map(([p, c, a]) => `<stop offset="${p}" stop-color="${shade(c, light)}" stop-opacity="${a == null ? 1 : a}"/>`).join('');
+      const ang = (g.angle == null ? 90 : g.angle) * Math.PI / 180, dx = Math.cos(ang), dy = Math.sin(ang), k = (Math.abs(dx) * w + Math.abs(dy) * h) / 2;
+      const inv = (q) => ` gradientTransform="matrix(${1 / q[0]} 0 0 ${1 / q[1]} ${-q[2] / q[0]} ${-q[3] / q[1]})"`;
+      mats.forEach((q, i) => { if (q) defs += g.type === 'radial' ? `<radialGradient id="${id}g${i}"${inv(q)} gradientUnits="userSpaceOnUse" cx="${w / 2}" cy="${h / 2}" r="${Math.hypot(w, h) / 2}">${st}</radialGradient>`
+        : `<linearGradient id="${id}g${i}"${inv(q)} gradientUnits="userSpaceOnUse" x1="${w / 2 - dx * k}" y1="${h / 2 - dy * k}" x2="${w / 2 + dx * k}" y2="${h / 2 + dy * k}">${st}</linearGradient>`; });
+      paint = null;
+    }
+    defs += `<g id="${id}f" fill="${paint || fill}" stroke="${sw && !d3 ? o.stroke : 'none'}" stroke-linejoin="round">${flatFor(sw, paint ? null : id + 'g')}</g>`;
+    let out = '';
+    if (wa.shadow && !d3) {
+      const s = wa.shadow, rot = -(o.rotation || 0) * Math.PI / 180, dx = s.dx * Math.cos(rot) - s.dy * Math.sin(rot), dy = s.dx * Math.sin(rot) + s.dy * Math.cos(rot);
+      defs += `<g id="${id}s" fill="${s.color}" stroke="${sw ? s.color : 'none'}" stroke-linejoin="round">${flatFor(sw)}</g>`;
+      out += `<g transform="translate(${dx.toFixed(2)} ${dy.toFixed(2)})" opacity="${s.opacity}">${warped(id + 's', 0)}</g>`;
+    }
+    if (d3) {
+      const side = shade(d3.color || fill, Math.max(0.06, d3.sideLight * 0.4)), a = project(F0(0.5, 0.5), 0), b = project(F0(0.02, 0.5), d3.depth), c = project(F0(0.02, 0.5), 0), b2 = project(F0(0.98, 0.5), d3.depth), c2 = project(F0(0.98, 0.5), 0);
+      const far = Math.max(Math.hypot(b[0] - c[0], b[1] - c[1]), Math.hypot(b2[0] - c2[0], b2[1] - c2[1])), n = Math.max(2, Math.min(straight ? 40 : 14, Math.ceil(far / 1.5)));
+      defs += `<g id="${id}d" fill="${side}" stroke="${side}" stroke-linejoin="round">${flatFor(Math.min(3, far / n))}</g>`;
+      for (let k = n; k >= 1; k--) out += warped(id + 'd', d3.depth * k / n);
+    }
+    out += warped(id + 'f', 0);
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="overflow:visible;display:block;position:absolute;inset:0"><defs>${defs}</defs>${out}</svg>`;
   };
 })();

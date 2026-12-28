@@ -12,6 +12,7 @@
 'use strict';
 
 const zlib = require('zlib');
+const { presetPath, SIMILAR } = require('./pubshapes');
 const { readCFB } = require('./cfb');
 
 const EMU = 914400;
@@ -214,6 +215,7 @@ function readPub(buffer) {
   const delayBuf = cfb.get('Escher/EscherDelayStm') || Buffer.alloc(0);
 
   const st = {
+    defaultTab: 36,   // points
     palette: [], textColors: [], fonts: [], defaultChar: [], defaultPara: [],
     texts: new Map(),          // textId -> paragraphs
     shapes: new Map(),         // seqNum -> info
@@ -260,6 +262,12 @@ function parseQuill(s, st) {
   const tableCellEnds = new Map();
   for (const r of refs) {
     if (r.name === 'TEXT') textRef = r;
+    else if (r.name === 'SGP ') {
+      // Publication-wide text settings. Block 0 is the default tab spacing (EMU); Publisher leaves it out when it is the usual
+      // half inch. Bulletins and prayer lists here use a quarter inch, so it has to be read from each file.
+      s.seek(r.offset + 4);
+      while (r.length > 4 && s.still(r.offset + r.length)) { const b = parseBlock(s, true); if (b.id === 0 && b.type === 0x22 && b.data > 0) st.defaultTab = Math.round(b.data / 1270) / 10; }
+    }
     else if (r.name === 'STRS') {
       s.seek(r.offset);
       const n = s.u32();
@@ -366,6 +374,11 @@ function charStyle(s) {
     switch (b.id) {
       case 0x02: style.bold = true; break;
       case 0x03: style.italic = true; break;
+      case 0x04: style.effect = 'outline'; break;
+      case 0x05: style.effect = 'shadow'; break;    // checked against Publisher's own pictures of the headings
+      case 0x16: style.effect = 'emboss'; break;
+      case 0x17: style.effect = 'engrave'; break;
+      case 0x1B: style.spacing = (b.data | 0) / 12700; break;   // letter spacing in EMU
       case 0x1E: style.underline = UNDERLINE[b.data & 0xff] || ((b.data & 0xff) ? 'single' : null); break;
       case 0x0C: style.size = b.data * 72 / EMU; break;
       case 0x2E: style.color = b.data; break;
@@ -374,6 +387,15 @@ function charStyle(s) {
         while (s.still(b.dataOffset + b.dataLength)) {
           const sb = parseBlock(s, true);
           if (sb.id === 0x0) { style.color = sb.data; break; }
+        }
+        s.seek(b.dataOffset + b.dataLength);
+        break;
+      }
+      case 0x58: { // text fill container: colour index, then opacity (100000 = solid)
+        s.seek(b.dataOffset + 4);
+        while (s.still(b.dataOffset + b.dataLength)) {
+          const sb = parseBlock(s, true);
+          if (sb.id === 0x2 && sb.data > 0 && sb.data < 100000) style.alpha = Math.round(sb.data / 1000) / 100;
         }
         s.seek(b.dataOffset + b.dataLength);
         break;
@@ -391,7 +413,7 @@ function charStyle(s) {
         s.seek(b.dataOffset + b.dataLength);
         break;
       }
-      case 0x0F: style.superSub = b.data; break;
+      case 0x0F: style.superSub = b.data & 0xff; break;   // only the low byte is the setting
       case 0x13: style.smallCaps = true; break;
       case 0x14: style.allCaps = true; break;
       case 0x1F: style.tracking = b.data / 10; break;   // percent x10 (COM Font.Tracking; 1100 = 110%)
@@ -430,6 +452,13 @@ function paraStyle(s) {
       case 0x08: style.dropLines = b.data; break;
       case 0x2D: style.dropLetters = b.data; break;
       case 0x53: style.dropFont = b.data; break;
+      case 0x55: style.dropItalic = true; break;   // there only when the cap is italic (all 37 caps checked against Publisher)
+      case 0x56: { // drop cap colour: an index into the file's list of text colours
+        s.seek(b.dataOffset + 4);
+        while (s.still(b.dataOffset + b.dataLength)) { const c = parseBlock(s, true); if (c.id === 0) style.dropColor = c.data; }
+        s.seek(b.dataOffset + b.dataLength);
+        break;
+      }
       case 0x32: { // tab stops
         const tabs = [];
         s.seek(b.dataOffset + 4);
@@ -443,7 +472,8 @@ function paraStyle(s) {
                 s.seek(te.dataOffset + 4);
                 const tabEntry = {};
                 while (s.still(te.dataOffset + te.dataLength)) { const tb = parseBlock(s, true); tabEntry[tb.id] = tb.data; }
-                if (tabEntry[0] != null) { tabs.push(tabEntry[0]); if (Object.keys(tabEntry).length > 1) (tabs.extra = tabs.extra || []).push(tabEntry); }
+                // 0 = position; 1 = how text sits there (low byte: 1 right, 2 centre, 3 decimal, missing = left); 2 = leader character code
+                if (tabEntry[0] != null) tabs.push({ pos: tabEntry[0], kind: [null, 'r', 'c', 'd'][(tabEntry[1] || 0) & 0xff] || 'l', leader: { 46: '.', 45: '-', 95: '_', 183: '\u00b7' }[(tabEntry[2] || 0) & 0xffff] || '' });
                 s.seek(te.dataOffset + te.dataLength);
               }
             }
@@ -659,6 +689,7 @@ function parseContents(s, st, shapeInfo) {
           const sb = parseBlock(s, true);
           if (sb.id === 0) st.pageOrder.push(sb.data);
         }
+      } else if (b.id === 0x11 && b.type === 0x20) { st.spreads = b.data === 1;   // laid out as a booklet, two facing pages at a time
       } else skipBlock(s, b);
     }
   }
@@ -999,7 +1030,8 @@ function parseEscherShape(s, sp, cs, abs, st, shapeInfo, group) {
         const nEl = grad.readUInt16LE(0), cb = grad.readUInt16LE(4) || 8;
         for (let i = 0; i < nEl && 6 + i * cb + 8 <= grad.length; i++) stops.push({ c: grad.readUInt32LE(6 + i * cb), p: fixed16(grad.readInt32LE(10 + i * cb)) });
       }
-      if (stops.length < 2) {
+      const listed = stops.length > 1;
+      if (!listed) {
         const focus = v.has(0x018C) ? (v.get(0x018C) | 0) : 0;
         const a = fillColor != null ? fillColor : 0xFFFFFF;
         if (Math.abs(focus) === 50) stops = [{ c: a, p: 0 }, { c: back, p: 0.5 }, { c: a, p: 1 }];
@@ -1007,7 +1039,7 @@ function parseEscherShape(s, sp, cs, abs, st, shapeInfo, group) {
         else stops = [{ c: a, p: 0 }, { c: back, p: 1 }];
       }
       let ang = v.has(0x018B) ? fixed16(v.get(0x018B)) : 0;
-      if (!v.has(0x018B) && fillType === 7) stops = stops.slice().reverse().map((x, i, a) => ({ c: x.c, p: 1 - stops[stops.length - 1 - i].p }));   // no angle given: Publisher paints back colour at the top
+      if (!v.has(0x018B) && fillType === 7 && !listed) stops = stops.slice().reverse().map((x, i, a) => ({ c: x.c, p: 1 - stops[stops.length - 1 - i].p }));   // no angle given: Publisher paints back colour at the top
       info.gradient = { type: fillType === 5 || fillType === 6 ? 'radial' : 'linear', angle: ang, stops,
         backOpacity: v.has(0x0184) ? v.get(0x0184) / 0xFFFF : null, base: fillColor != null ? fillColor : 0xFFFFFF };
     } else if (fillType === 2 || fillType === 3) {
@@ -1020,7 +1052,20 @@ function parseEscherShape(s, sp, cs, abs, st, shapeInfo, group) {
     // WordArt: text on a preset curve (shape types 136-159), text in 0x00C0, font name in 0x00C5
     if (complex.has(0xC0C0)) {
       const u16 = (b) => b.toString('utf16le').replace(/\u0000+$/, '');
-      info.wordArt = { text: u16(complex.get(0xC0C0)), font: complex.has(0xC0C5) ? u16(complex.get(0xC0C5)) : null, flags: v.get(0x00FF) != null ? v.get(0x00FF) >>> 0 : 0, size: v.has(0x00C3) ? v.get(0x00C3) / 65536 : null };
+      info.wordArt = { text: u16(complex.get(0xC0C0)), font: complex.has(0xC0C5) ? u16(complex.get(0xC0C5)) : null, flags: v.get(0x00FF) != null ? v.get(0x00FF) >>> 0 : 0, size: v.has(0x00C3) ? v.get(0x00C3) / 65536 : null, v: 2 };
+      const num = (id, d) => (v.has(id) ? v.get(id) | 0 : d), wa = info.wordArt;
+      wa.adj = [0x147, 0x148].map(id => (v.has(id) ? v.get(id) | 0 : null));
+      if (num(0x23F, 0) & 2) wa.shadow = { c: v.has(0x201) ? v.get(0x201) : 0x808080, opacity: Math.round(num(0x204, 65536) / 655.36) / 100, dx: num(0x205, 25400) / 12700, dy: num(0x206, 25400) / 12700 };
+      if (num(0x2BF, 0) & 8) {
+        // How much light the front gets: the two lamps' strength times how squarely each one faces the text, plus the general light
+        const lamp = (x, y, z, k) => { const a = num(x, k ? -50000 : 50000), b = num(y, 0), c = num(z, 10000), len = Math.hypot(a, b, c) || 1; return c / len; };
+        const amb = num(0x2D2, 20000) / 65536, f1 = num(0x2D6, 38000) / 65536, f2 = num(0x2DA, 38000) / 65536;
+        wa.d3 = { depth: num(0x285, 457200) / 12700 + num(0x284, 0) / 12700, rotY: num(0x2C0, 0) / 65536, rotX: num(0x2C1, 0) / 65536, parallel: !!(num(0x2FF, 4) & 4),
+          viewX: num(0x2CB, 1250000) / 12700, viewY: num(0x2CC, -1250000) / 12700, viewZ: num(0x2CD, 9000000) / 12700, originX: num(0x2CE, 32768) / 65536, originY: num(0x2CF, -32768) / 65536,
+          skewAngle: num(0x2D0, -8847360) / 65536, skewAmount: num(0x2D1, 50) / 100, c: (num(0x2BF, 0) & 2) && v.has(0x287) ? v.get(0x287) : null,
+          light: Math.min(1, amb + f1 * lamp(0x2D3, 0x2D4, 0x2D5, 0) + f2 * lamp(0x2D7, 0x2D8, 0x2D9, 1)) };
+        wa.d3.sideLight = Math.min(1, amb + 0.25 * f1);
+      }
     }
     // Recolor Picture (Format Picture > Recolor): colour in the tertiary set 0x011A, switched on by 0x013F (high bit 0x40)
     if (tv.has(0x011A) && ((tv.get(0x013F) || 0) & 0x400000)) info.picRecolor = tv.get(0x011A);
@@ -1045,15 +1090,20 @@ function parseEscherShape(s, sp, cs, abs, st, shapeInfo, group) {
       }
     }
     if (v.has(F.LINE_DASHING)) { const d = v.get(F.LINE_DASHING); info.dash = d === 0 ? 'solid' : (d === 2 || d === 5) ? 'dot' : 'dash'; }
+    if (v.get(0x01CD) >= 1 && v.get(0x01CD) <= 4) info.compound = [null, 'double', 'thickThin', 'thinThick', 'triple'][v.get(0x01CD)];
     if (v.has(F.BEGIN_ARROW)) info.arrowStart = v.get(F.BEGIN_ARROW) > 0;
     if (v.has(F.END_ARROW)) info.arrowEnd = v.get(F.END_ARROW) > 0;
     if (v.has(F.ADJUST1)) info.adjust1 = v.get(F.ADJUST1) | 0;
+    info.adjust = [0x147, 0x148].map(id => (v.has(id) ? v.get(id) | 0 : null));
+    if (v.has(0x0107)) info.picTransparent = v.get(0x0107);   // Set Transparent Color
     if (v.has(F.ROTATION)) {
       let rot = fixed16(v.get(F.ROTATION)) % 360;
       if (rot < 0) rot += 360;
       info.rotation = rot;
       rotated90 = (rot >= 45 && rot < 135) || (rot >= 225 && rot < 315);
     }
+    // Room kept between the object and text flowing around it (left, top, right, bottom); 2.88 pt unless set by hand
+    { const wd = [0x384, 0x385, 0x386, 0x387].map(k => (v.has(k) ? Math.round((v.get(k) | 0) / 127) / 100 : 2.88)); if (wd.some(x => x !== 2.88 && x >= 0 && x < 200)) info.wrapDist = wd; }
     // Shadow (shadow props 0x0200–0x023F; softness may be in the tertiary set)
     const shBool = v.has(0x023F) ? v.get(0x023F) : tv.get(0x023F);
     if (shBool != null && (shBool & 0x20002) === 0x20002) {
@@ -1224,8 +1274,11 @@ function assemble(st) {
           let extra = 0;
           if (sc && Math.abs(sc - 100) > 0.5) extra += (sc / 100 - 1) * 0.38 * size;
           if (tr && Math.abs(tr - 100) > 0.5) extra += (tr / 100 - 1) * 0.25 * size;
+          if (cs.spacing) extra += cs.spacing;
           if (Math.abs(extra) > 0.02) run.tracking = Math.round(extra * 100) / 100;
         }
+        if (cs.effect) run.effect = cs.effect;
+        if (cs.alpha) run.alpha = cs.alpha;
         if (ss === 1) run.script = 'super'; else if (ss === 2) run.script = 'sub';
         runs.push(run);
       }
@@ -1249,8 +1302,17 @@ function assemble(st) {
       if (dl && dl > 1) {
         const df = pv('dropFont');
         out.dropCap = { lines: dl, letters: pv('dropLetters') || 1, font: df != null ? fontName(df) : null };
+        const dc = textColor(pv('dropColor'));
+        if (dc) out.dropCap.color = dc;
+        out.dropCap.bold = false;
+        out.dropCap.italic = pv('dropItalic') === true;
       }
-      { const tb = pv('tabs'); if (tb && tb.length) out.tabs = tb.map(e => r1(emuToPt(e))); }
+      { const tb = pv('tabs'); if (tb && tb.length) {
+        const list = tb.map(e => ({ pos: r1(emuToPt(e.pos)), kind: e.kind, leader: e.leader }));
+        out.tabs = list.map(e => e.pos);
+        if (list.some(e => e.kind !== 'l')) out.tabKinds = list.map(e => e.kind);
+        if (list.some(e => e.leader)) out.tabLeaders = list.map(e => e.leader);
+      } }
       if (markSize) out.markSize = markSize;
       { // Bullet character at the start of the paragraph, set in the symbol font when the code is in the private-use area (Wingdings etc.)
         const li2 = pv('listInfo');
@@ -1295,6 +1357,7 @@ function assemble(st) {
     }
     // Publisher's shape shadow is cast only by a shape's fill and outline (or a picture), never by the
     // text inside it, so a text box with no fill and no line shows no shadow there.
+    if (info.wrapDist) base.wrapDist = info.wrapDist;
     if (info.shadow && (info.fill != null || info.gradient || info.fillImage || info.line || info.image))
       base.shadow = Object.assign({}, info.shadow, { color: color(info.shadow.color) });
     const fill = { visible: info.fill != null, color: color(info.fill), transparency: info.fillOpacity != null ? 1 - info.fillOpacity : 0 };
@@ -1304,7 +1367,7 @@ function assemble(st) {
         stops: info.gradient.stops.map((x, i, arr) => [Math.max(0, Math.min(1, x.p)), (((x.c >>> 24) & 0xff) === 0x10 ? hex(finalColor(info.gradient.base, x.c, st.palette)) : color(x.c)),   // 0x10......: a darker/lighter tint of the fill colour (was read as a colour of its own: magenta)
         i === arr.length - 1 && info.gradient.backOpacity != null ? info.gradient.backOpacity : (info.fillOpacity != null ? info.fillOpacity : 1)]) };
     }
-    const line = info.line ? { visible: true, color: color(info.line.color), weight: Math.round(emuToPt(info.line.width) * 100) / 100, dash: info.dash || 'solid', beginArrow: !!info.arrowStart, endArrow: !!info.arrowEnd } : { visible: false };
+    const line = info.line ? { visible: true, compound: info.compound || undefined, color: color(info.line.color), weight: Math.round(emuToPt(info.line.width) * 100) / 100, dash: info.dash || 'solid', beginArrow: !!info.arrowStart, endArrow: !!info.arrowEnd } : { visible: false };
 
     // Tables → one text box per cell with a thin border
     if (info.table && info.textId != null) {
@@ -1323,23 +1386,10 @@ function assemble(st) {
       const colX = [0], rowY = [0];
       info.table.widths.forEach(w => colX.push(colX[colX.length - 1] + emuToPt(w)));
       info.table.heights.forEach(h => rowY.push(rowY[rowY.length - 1] + emuToPt(h)));
-      cells.forEach((c, ci) => {
-        const range = cellParaRanges[ci];
-        const cellParas = range ? allParas.slice(range[0], range[1] + 1) : [];
-        const r0 = c.r0 || 0, r1 = c.r1 != null ? c.r1 : r0, c0 = c.c0 || 0, c1 = c.c1 != null ? c.c1 : c0;
-        const cx = colX[Math.min(c0, colX.length - 1)], cw = (colX[Math.min(c1 + 1, colX.length - 1)] || cx) - cx;
-        const cy = rowY[Math.min(r0, rowY.length - 1)], chh = (rowY[Math.min(r1 + 1, rowY.length - 1)] || cy) - cy;
-        const m = c.margins || [];
-        const margins = [m[1], m[2], m[3], m[0]].map((x, k) => (x != null ? emuToPt(x) : [2.88, 3.6, 2.88, 3.6][k]));
-        out.push({
-          kind: 'text', name: 'Table cell', left: left + cx, top: top + cy, width: Math.max(4, cw), height: Math.max(4, chh), rotation: 0,
-          fill: (info.cellFills && info.cellFills[ci]) ? { visible: true, color: color(info.cellFills[ci].color) || '#ffffff', transparency: Math.round((1 - info.cellFills[ci].opacity) * 100) / 100 } : { visible: false },
-          line: { visible: false },
-          text: { margins, valign: (c.valign & 0xff) === 1 ? 'middle' : (c.valign & 0xff) === 2 ? 'bottom' : 'top', columns: 1, paras: cellParas.length ? cellParas : [{ align: 'left', runs: [] }] },
-        });
-      });
-      // Table borders: outside edges and the lines between rows / columns
+      const nRows = Math.max(1, rowY.length - 1), nCols = Math.max(1, colX.length - 1);
+      // Border styles: outside edges and the lines between rows / columns (each cell carries the sides it touches)
       const tl = info.tableLines;
+      let bTop = null, bBot = null, bLeft = null, bRight = null, inH = null, inV = null;
       if (tl) {
         const side = (base) => {
           const c = tl.tert.get(base);
@@ -1349,21 +1399,33 @@ function assemble(st) {
           const gridW = (info.gridAcross || info.gridDown) && info.gridWidth ? info.gridWidth : 0;   // 1.0.09: when the grid is stored as drawn line shapes, THEIR width is the border (verse registry 0.5 pt, missions notes 1 pt); the table's own 2 pt frame width and the zero outer widths are placeholders
           const wv = gridW ? gridW : (tl.tert.has(base + 0xb) ? tl.tert.get(base + 0xb) : (tl.width || 0));   // the table's own line width; none at all = no border (Bulletin 2009's table has neither and Publisher draws no lines; 10-18-20's has 0.5 pt and draws the row lines, not the column lines)
           if (!wv) return null;
-          return { visible: true, color: color(info.gridColor != null ? info.gridColor : c) || '#000000', weight: (emuToPt(wv) > 8 ? 0.75 : Math.round(emuToPt(wv) * 100) / 100), dash: 'solid' };   // wider than 8 pt on a table is BorderArt's band width (not decoded yet): a hairline, not a black slab
+          return { w: (emuToPt(wv) > 8 ? 0.75 : Math.round(emuToPt(wv) * 100) / 100), c: color(info.gridColor != null ? info.gridColor : c) || '#000000', dash: 'solid' };   // wider than 8 pt on a table is BorderArt's band width (not decoded yet): a hairline, not a black slab
         };
-        const W2 = colX[colX.length - 1], H2 = rowY[rowY.length - 1];
-        const seg = (ln, x1, y1, x2, y2) => { if (ln) out.push({ kind: 'line', name: 'Table border', left: Math.min(x1, x2), top: Math.min(y1, y2), width: Math.abs(x2 - x1), height: Math.abs(y2 - y1), rotation: 0, x1, y1, x2, y2, line: ln }); };
         const outerOk = !(info.gridAcross || info.gridDown) || (info.gridAcross && info.gridDown);   // row lines only (10-18-20): no outer frame
-        if (outerOk) {
-        seg(side(0x0580), left, top, left + W2, top);
-        seg(side(0x0600), left, top + H2, left + W2, top + H2);
-        seg(side(0x0540), left, top, left, top + H2);
-        seg(side(0x05C0), left + W2, top, left + W2, top + H2);
-        }
-        const inH = side(0x0640), inV = side(0x0680) || (info.gridDown ? side(0x0640) : null);   // drawn down lines use the across lines' style
-        for (let k = 1; k < rowY.length - 1; k++) seg(inH, left, top + rowY[k], left + W2, top + rowY[k]);
-        for (let k = 1; k < colX.length - 1; k++) seg(inV, left + colX[k], top, left + colX[k], top + H2);
+        if (outerOk) { bTop = side(0x0580); bBot = side(0x0600); bLeft = side(0x0540); bRight = side(0x05C0); }
+        inH = side(0x0640); inV = side(0x0680) || (info.gridDown ? side(0x0640) : null);   // drawn down lines use the across lines' style
       }
+      const tableKey = 'pubtbl' + (info.table.cellsSeq != null ? info.table.cellsSeq : '') + '_' + info.textId + '_' + Math.round(left) + '_' + Math.round(top);
+      cells.forEach((c, ci) => {
+        const range = cellParaRanges[ci];
+        const cellParas = range ? allParas.slice(range[0], range[1] + 1) : [];
+        const r0 = c.r0 || 0, r1 = c.r1 != null ? c.r1 : r0, c0 = c.c0 || 0, c1 = c.c1 != null ? c.c1 : c0;
+        const cx = colX[Math.min(c0, colX.length - 1)], cw = (colX[Math.min(c1 + 1, colX.length - 1)] || cx) - cx;
+        const cy = rowY[Math.min(r0, rowY.length - 1)], chh = (rowY[Math.min(r1 + 1, rowY.length - 1)] || cy) - cy;
+        const m = c.margins || [];
+        const margins = [m[1], m[2], m[3], m[0]].map((x, k) => (x != null ? emuToPt(x) : [2.88, 3.6, 2.88, 3.6][k]));
+        const cb = {};
+        const put = (k, v) => { if (v) cb[k] = Object.assign({}, v); };
+        put('t', r0 <= 0 ? bTop : inH); put('b', r1 >= nRows - 1 ? bBot : inH);
+        put('l', c0 <= 0 ? bLeft : inV); put('r', c1 >= nCols - 1 ? bRight : inV);
+        out.push({
+          kind: 'text', name: 'Table cell', left: left + cx, top: top + cy, width: Math.max(4, cw), height: Math.max(4, chh), rotation: 0,
+          fill: (info.cellFills && info.cellFills[ci]) ? { visible: true, color: color(info.cellFills[ci].color) || '#ffffff', transparency: Math.round((1 - info.cellFills[ci].opacity) * 100) / 100 } : { visible: false },
+          line: { visible: false },
+          table: { key: tableKey, r: r0, c: c0, rs: r1 - r0 + 1, cs: c1 - c0 + 1, rows: nRows, cols: nCols, borders: cb },
+          text: { margins, valign: (c.valign & 0xff) === 1 ? 'middle' : (c.valign & 0xff) === 2 ? 'bottom' : 'top', columns: 1, paras: cellParas.length ? cellParas : [{ align: 'left', runs: [] }] },
+        });
+      });
       return;
     }
 
@@ -1403,7 +1465,7 @@ function assemble(st) {
       // black swirl is a black swirl on a purple frame. Drawn as a plain box just beneath the picture.
       if (info.fill != null && fill && fill.visible && fill.color && !info.fillImage && /\.(wmf|emf|png|gif)$/i.test(name))
         out.push(Object.assign({}, base, { kind: 'shape', shape: frame === 'ellipse' ? 'ellipse' : 'rect', fill, line: { visible: false }, radius: 0, name: 'Picture background' }));
-      out.push(Object.assign(base, { kind: 'picture', image: name, crop: info.crop || null, flipH: info.flipH, flipV: info.flipV, line, frame }, adjust ? { adjust } : {}));
+      out.push(Object.assign(base, { kind: 'picture', image: name, crop: info.crop || null, transparentColor: info.picTransparent != null ? color(info.picTransparent) : undefined, flipH: info.flipH, flipV: info.flipV, line, frame }, adjust ? { adjust } : {}));
       return;
     }
     if (LINE_TYPES.has(info.escherType)) {
@@ -1439,7 +1501,12 @@ function assemble(st) {
       wrapAround,
       chain: linked ? { id: info.textId, index: info.chainIndex || 0 } : null, margins: artInset ? baseMargins.map(m => m + artInset) : baseMargins, valign: info.valign === 1 ? 'middle' : info.valign === 2 ? 'bottom' : 'top', columns: info.columns || 1, columnGap: info.columnGap, paras } : null;
     if (info.wordArt && info.wordArt.text) {
-      out.push(Object.assign(base, { kind: 'shape', shape: 'wordart', fill, line, radius: 0, wordArt: Object.assign({ preset: info.escherType }, info.wordArt) }));
+      out.push(Object.assign(base, { kind: 'shape', shape: 'wordart', fill, line, radius: 0, wordArt: (() => {
+        const wa = Object.assign({ preset: info.escherType }, info.wordArt);
+        if (wa.shadow) { wa.shadow.color = color(wa.shadow.c); delete wa.shadow.c; }
+        if (wa.d3) { if (wa.d3.c != null) wa.d3.color = color(wa.d3.c); delete wa.d3.c; }
+        return wa;
+      })() }));
       return;
     }
     const kind = SHAPE_KIND[info.escherType];
@@ -1450,6 +1517,16 @@ function assemble(st) {
         const radius = kind === 'roundrect' ? (info.adjust1 != null ? info.adjust1 / 21600 : 0.1667) * Math.min(width, height) : 0;
         out.push(Object.assign(base, { kind: 'shape', shape: kind, fill, line, radius, text: textInfo }));
       }
+      return;
+    }
+    // Office shapes PageStudio has no shape of its own for: drawn from their real outline, handles included
+    const preset = presetPath(info.escherType, info.adjust);
+    if (preset) {
+      out.push(Object.assign(base, { kind: 'shape', shape: 'custom', fill, line, path: preset, radius: 0, text: textInfo }));
+      return;
+    }
+    if (SIMILAR[info.escherType]) {
+      out.push(Object.assign(base, { kind: 'shape', shape: SIMILAR[info.escherType], fill, line, radius: 0, text: textInfo }));
       return;
     }
     if (paras || info.escherType === 202) {
@@ -1654,6 +1731,8 @@ function assemble(st) {
   } : null;
   const result = {
     source: 'PageStudio reader',
+    defaultTab: st.defaultTab,
+    spreads: !!st.spreads,
     mailMerge: st.mailMerge ? { path: st.mailMerge.path, table: st.mailMerge.table || null } : null,
     sheet,
     margins,

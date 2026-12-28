@@ -187,9 +187,34 @@
     return null;
   }
 
+  // A Windows metafile (EMF) that is only a wrapper around one photo: take the photo out as it is.
+  // The drawing library below leaves these blank. Returns null for anything that really is a drawing.
+  function emfPhoto(bytes) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), draws = (t) => (t >= 2 && t <= 8) || t === 15 || (t >= 53 && t <= 57) || (t >= 62 && t <= 64) || (t >= 71 && t <= 74) || (t >= 76 && t <= 97) || t === 108 || t >= 114;
+    let at = -1;
+    for (let o = 0; o + 8 <= bytes.length;) {
+      const t = dv.getUint32(o, true), n = dv.getUint32(o + 4, true);
+      if (draws(t)) { if (t !== 81 || at >= 0) return null; at = o; }
+      if (n < 8 || t === 14) break;
+      o += n;
+    }
+    if (at < 0) return null;
+    const u = (k) => dv.getUint32(at + k, true), i = (k) => dv.getInt32(at + k, true);
+    const bmi = u(48), cbBmi = u(52), bits = u(56), cbBits = u(60);
+    if (u(68) !== 0x00CC0020 || cbBmi < 40 || !cbBits || at + bits + cbBits > bytes.length) return null;
+    const w = dv.getInt32(at + bmi + 4, true), h = Math.abs(dv.getInt32(at + bmi + 8, true));
+    if (i(32) || i(36) || i(40) !== w || i(44) !== h) return null;   // only part of the photo is used: leave it
+    const out = new Uint8Array(14 + cbBmi + cbBits), od = new DataView(out.buffer);
+    out[0] = 0x42; out[1] = 0x4D; od.setUint32(2, out.length, true); od.setUint32(10, 14 + cbBmi, true);
+    out.set(bytes.subarray(at + bmi, at + bmi + cbBmi), 14); out.set(bytes.subarray(at + bits, at + bits + cbBits), 14 + cbBmi);
+    return 'data:image/bmp;base64,' + b64(out);
+  }
+
   // Clip art in Publisher files is often a Windows metafile (EMF/WMF); draw it as SVG
   function metafileToDataUrl(ext, bytes) {
     try {
+      const photo = ext === 'emf' ? emfPhoto(bytes) : null;
+      if (photo) return photo;
       const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       const dv = new DataView(ab);
       let svg;

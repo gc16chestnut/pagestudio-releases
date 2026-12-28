@@ -161,6 +161,21 @@
     ctx.fillText('Clip art', c.width / 2, c.height / 2);
     return c.toDataURL('image/png');
   }
+  /** Publisher's Set Transparent Color: every dot of exactly that colour becomes see-through. */
+  async function clearColor(dataUrl, hex) {
+    try {
+      const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = dataUrl; });
+      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+      const d = g.getImageData(0, 0, c.width, c.height), px = d.data, n = parseInt(hex.slice(1), 16), R = n >> 16, G = (n >> 8) & 255, B = n & 255;
+      let hit = false;
+      const near = /^data:image\/jpe?g/i.test(dataUrl) ? 9 : 0;   // a photo's plain background is never perfectly even
+      for (let i = 0; i < px.length; i += 4) if (Math.abs(px[i] - R) <= near && Math.abs(px[i + 1] - G) <= near && Math.abs(px[i + 2] - B) <= near) { px[i + 3] = 0; hit = true; }
+      if (!hit) return dataUrl;
+      g.putImageData(d, 0, 0);
+      return c.toDataURL('image/png');
+    } catch { return dataUrl; }
+  }
   async function cropPicture(dataUrl, crop) {
     try {
       const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = dataUrl; });
@@ -325,6 +340,7 @@
           let dataUrl = images[s.image];
           if (!dataUrl) { dataUrl = placeholderPicture(geo.w, geo.h); notes.placeholders++; }
           else if (s.crop && s.crop.some(c => c)) dataUrl = await cropPicture(dataUrl, s.crop);
+          if (s.transparentColor) dataUrl = await clearColor(dataUrl, s.transparentColor);
           const id = PS.uid('a');
           const dims = await App.measureImage(dataUrl);
           doc.assets[id] = { name: s.name || s.image || 'Picture', mime: 'image/png', dataUrl, w: dims ? dims.w : 100, h: dims ? dims.h : 100 };
@@ -335,12 +351,18 @@
           if (s.note) notes.asPictures++;
         }
         const made = out.length > before ? out[out.length - 1] : null;
+        if (made && s.wrapDist && made.type !== 'line') made.wrapDist = s.wrapDist;
+        if (made && s.line && s.line.visible && s.line.compound && (made.type === 'line' || made.type === 'text')) made.compound = s.line.compound;
         if (made && s.groupId) made.groupId = s.groupId;
         else if (made && made.tableId) made.groupId = made.tableId;
         if (made && s.shadow && made.type !== 'line') made.effects = Object.assign({}, made.effects || {}, shadowFx(s));
+        if (made && made.effects && made.effects.shadow && (made.type === 'text' || made.type === 'shape') && made.html && !made.fill && !made.fillGradient && !made.fillImage && !made.fillPattern && !made.borderArt) made.effects.shadow.shapeOnly = true;
         // An object whose own layout flags are present but lack the wrap bits doesn't push text aside (e.g. a logo under a heading)
         if (made && s.borderArt) { made.borderArt = s.borderArt; if (s.borderArt.type === 'pub' && made.stroke) made.stroke = 'transparent'; }   // the pattern replaces the plain line; its width still insets the text
         if (made && s.layoutFlags != null && (s.layoutFlags & 3) !== 3 && made.type !== 'text') made.wrap = 'none';
+        // ...and one that has them pushes aside the text of the boxes behind it, whatever kind of object it is (checked against
+        // Publisher's own wrap settings for 450 shapes). Table cells belong to their table and never do.
+        if (made && s.layoutFlags != null && (s.layoutFlags & 3) === 3 && (made.type === 'text' || made.type === 'shape') && !made.tableCell && !s.table) made.wrap = 'square';
         if (made && s.text && (s.text.wrapAround === false || (s.text.wrapAround == null && s.text.noWrap))) made.wrapText = false;
       } catch (e) {
         console.error('import shape failed', s, e);
@@ -372,6 +394,88 @@
   };
 
   /**
+   * Paragraphs with line spacing above single (a form set at 1.19 lines, say) take more room here than in Publisher, so
+   * the last lines of a box that exactly filled its frame in Publisher (a signature line at the bottom of a form) would
+   * drop out of view. Bring those paragraphs' spacing back toward single just far enough for the text to fit. A box that
+   * still doesn't fit at single spacing really overflowed in Publisher too, and is left as it was.
+   */
+  function tightenParagraphSpacing(o, list, ratio) {
+    const SINGLE = 1.15;
+    const html0 = o.html;
+    const build = (t) => {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html0;
+      let any = false;
+      tpl.content.querySelectorAll('[style*="line-height"]').forEach(e => {
+        e.setAttribute('style', e.getAttribute('style').replace(/line-height:\s*([\d.]+)/, (m, v) => {
+          const x = parseFloat(v);
+          if (!(x > SINGLE + 0.01)) return m;
+          any = true;
+          return 'line-height: ' + (Math.floor((SINGLE + (x - SINGLE) * t) * 1000) / 1000);
+        }));
+      });
+      return any ? tpl.innerHTML : null;
+    };
+    const fits = (t) => { const h = build(t); if (h == null) return false; o.html = h; return ratio(o, list) <= 1.002; };
+    if (build(1) == null || !fits(0)) { o.html = html0; return; }
+    let lo = 0, hi = 1;
+    for (let k = 0; k < 7; k++) { const mid = (lo + hi) / 2; if (fits(mid)) lo = mid; else hi = mid; }
+    o.html = build(lo);
+  }
+
+  /**
+   * Publisher's drop cap reaches from the top of its first line to the baseline of its last one, measured with the lines
+   * as they really are. Sizes each imported cap that way and makes it hold back exactly its own number of lines.
+   */
+  function fitDropCaps(doc) {
+    const host = document.createElement('div'), cx = document.createElement('canvas').getContext('2d');
+    host.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden;';
+    document.body.append(host);
+    const CAP = 'span[style*="initial-letter"]', px = PS.PX_PER_PT;
+    const metrics = (cs) => { cx.font = `${cs.fontStyle} ${cs.fontWeight} 200px ${cs.fontFamily}`; const m = cx.measureText('H'); return { cap: m.actualBoundingBoxAscent / 200, a: m.fontBoundingBoxAscent / 200, d: m.fontBoundingBoxDescent / 200 }; };
+    try {
+      for (const list of [doc.master.objects, ...doc.pages.map(p => p.objects)]) {
+        for (const o of list) {
+          if (!o.html || !/initial-letter/.test(o.html)) continue;
+          host.innerHTML = '';
+          host.append(PS.renderObject(o, { doc, editable: false, list }));
+          const c = host.querySelector('.ps-text-content'); if (!c) continue;
+          const tpl = document.createElement('template'); tpl.innerHTML = o.html;
+          const shown = [...c.querySelectorAll(CAP)], kept = [...tpl.content.querySelectorAll(CAP)];
+          if (shown.length !== kept.length) continue;
+          shown.forEach((sp, i) => {
+            const cs = getComputedStyle(sp), lines = parseInt((sp.getAttribute('style').match(/initial-letter:\s*(\d+)/) || [])[1], 10);
+            const block = sp.closest('p,div,li') || sp.parentElement;
+            if (!(lines > 1) || cs.float !== 'left' || !block) return;
+            const tw = document.createTreeWalker(block, NodeFilter.SHOW_TEXT), at = [];
+            let n, body = null;
+            while ((n = tw.nextNode())) {
+              if (sp.contains(n) || !n.data.trim()) continue;
+              if (!body) body = getComputedStyle(n.parentElement);
+              const r = document.createRange(); r.selectNodeContents(n);
+              for (const q of r.getClientRects()) if (q.width > 1 && !at.some(y => Math.abs(y - q.bottom) < 3)) at.push(q.bottom);
+              if (at.length > 3) break;
+            }
+            if (!body) return;
+            const size = parseFloat(body.fontSize) / px, lh = parseFloat(getComputedStyle(block).lineHeight) / px;
+            let L = at.length > 1 ? (at[1] - at[0]) / px : lh;
+            if (!(L > size * 0.7 && L < size * 2.5)) L = lh > 0 ? lh : size * 1.15;
+            const f = metrics(cs), b = metrics(body);
+            if (!(f.cap > 0.3)) return;
+            const fs = ((lines - 1) * L + 0.82 * size) / f.cap;
+            const base = (lines - 1) * L + (L - (b.a + b.d) * size) / 2 + b.a * size;   // where the last line's words stand
+            const st = kept[i].style;
+            st.fontSize = PS.round(fs, 1) + 'pt';
+            st.lineHeight = PS.round(Math.max(1, 2 * base + (f.d - f.a) * fs), 1) + 'pt';
+            st.height = PS.round((lines - 0.5) * L, 1) + 'pt';
+          });
+          o.html = tpl.innerHTML;
+        }
+      }
+    } finally { host.remove(); }
+  }
+
+  /**
    * Publisher's single line spacing is tighter than a browser's for many fonts (display fonts especially), so a
    * heading that just fits its box in Publisher would spill over here. A box whose text doesn't fit gets its line
    * spacing brought down — never below 1.0 — until the text fits, the way it looked in Publisher. Boxes that still
@@ -397,7 +501,7 @@
           if (ratio(o, list) <= 1.002) continue;
           const start = typeof orig === 'number' ? orig : 1.25;
           o.lineHeight = 1.0;
-          if (ratio(o, list) > 1.002) { o.lineHeight = orig; continue; }
+          if (ratio(o, list) > 1.002) { o.lineHeight = orig; tightenParagraphSpacing(o, list, ratio); continue; }
           let lo = 1.0, hi = start;
           for (let k = 0; k < 7; k++) {
             const mid = (lo + hi) / 2;
@@ -648,7 +752,44 @@
         doc.pages.push(page);
       }
       if (!doc.pages.length) doc.pages.push(PS.newPage());
+      // In a booklet, Publisher keeps a background that runs across two facing pages on one of them. Each page is on its own
+      // here, so the facing page gets its half too (Teens For Christ newsletters lost it on every right-hand page).
+      if (d.spreads) {
+        const W = doc.page.width;
+        const across = (from, to, dx) => {
+          const copies = from.objects.filter(o => (o.type === 'image' || (o.type === 'shape' && !o.html)) && !o.rotation && !o.tableCell && (dx < 0 ? o.x + o.w - W : -o.x) > W * 0.25)
+            .map(o => Object.assign(JSON.parse(JSON.stringify(o)), { id: PS.uid(), x: o.x + dx, groupId: undefined }));
+          to.unshift(...copies);
+        };
+        // Something laid mostly on the facing page (stored with the page it was started from) belongs to that page
+        const shift = (from, to, dx) => {
+          const units = new Map();
+          for (const o of from.objects) { const k = o.groupId || o.tableId || o.id; if (!units.has(k)) units.set(k, []); units.get(k).push(o); }
+          for (const u of units.values()) {
+            const bs = u.map(PS.visualBounds), x0 = Math.min(...bs.map(b => b.x)), x1 = Math.max(...bs.map(b => b.x + b.w)), y0 = Math.min(...bs.map(b => b.y)), y1 = Math.max(...bs.map(b => b.y + b.h));
+            const mid = (x0 + x1) / 2;
+            if (!(dx < 0 ? mid > W + 1 && x0 < 2 * W : mid < -1 && x1 > -W) || y1 < 0 || y0 > doc.page.height) continue;
+            from.objects = from.objects.filter(o => !u.includes(o));
+            u.forEach(o => PS.moveObj(o, dx, 0));
+            if (dx < 0 && u.length === 1 && u[0].type === 'text' && u[0].x < 0 && u[0].x > -12) u[0].x = 0;   // no first letters lost in the fold
+            const back = (x1 - x0) * (y1 - y0) > W * doc.page.height * 0.5 && !u.some(o => o.html);
+            if (back) to.objects.unshift(...u); else to.objects.push(...u);
+          }
+        };
+        for (let i = 1; i + 1 < doc.pages.length; i += 2) {
+          shift(doc.pages[i], doc.pages[i + 1], -W); shift(doc.pages[i + 1], doc.pages[i], W);
+          const forRight = [], forLeft = [];
+          across(doc.pages[i], forRight, -W); across(doc.pages[i + 1], forLeft, W);
+          doc.pages[i + 1].objects.unshift(...forRight); doc.pages[i].objects.unshift(...forLeft);
+        }
+      }
       flowLinkedText(notes.chains);
+      // The publication's own default tab spacing (Format > Tabs > Default tab stops), when the file says what it is
+      if (d.defaultTab > 0) {
+        for (const list of [doc.master.objects, doc.scratch.objects, ...doc.pages.map(pg => pg.objects)]) {
+          for (const o of list) if (o.type === 'text' || (o.type === 'shape' && o.html)) { o.tabSize = d.defaultTab; o.everyTab = true; }
+        }
+      }
       {
         const M = measureHost();
         measureHost.doc = doc;
@@ -656,7 +797,9 @@
         try { alignTabColumns(doc, M); } catch (e) { console.error('tab columns', e); }
         M.done();
       }
+      fitDropCaps(doc);
       fitSingleSpacing(doc);
+      fitDropCaps(doc);   // again, for boxes whose lines were just brought closer
       // Anything sitting completely off a page belongs on the shared scratch area
       for (const page of doc.pages) {
         for (let i = page.objects.length - 1; i >= 0; i--) {

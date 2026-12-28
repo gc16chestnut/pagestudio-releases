@@ -390,17 +390,32 @@
    * stop that is less than half a space away, which pushed some lines of tabbed lists one stop too far.) Each tab is
    * wrapped in a span that starts it a half-space earlier; the stop it lands on is the same, so nothing else moves.
    */
-  PS.fixTabs = (root) => {
+  PS.fixTabs = (root, everyTab) => {
     if (!root || root.textContent.indexOf('\t') < 0) return;
     const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const nodes = [];
-    while (w.nextNode()) if (w.currentNode.data.indexOf('\t') >= 0 && !(w.currentNode.parentElement && w.currentNode.parentElement.classList.contains('ps-tab'))) nodes.push(w.currentNode);
-    for (const n of nodes) {
+    const all = [];
+    while (w.nextNode()) all.push(w.currentNode);
+    // Every tab gets a half-space head start. A tab right after another tab already starts on a stop, so moving it back lands
+    // it on that same stop and "two tabs" come out as one. Text imported from .pub files (everyTab) leaves that second tab
+    // alone, as Publisher does. Documents made or saved before that was fixed keep the old spacing, so their layout never moves.
+    let prevTab = false, block = null;
+    const blockOf = (n) => (n.parentElement && n.parentElement.closest('p, li, div')) || null;
+    for (const n of all) {
+      if (n.parentElement && n.parentElement.classList.contains('ps-tab')) { prevTab = true; continue; }
+      const b = blockOf(n);
+      if (b !== block) { block = b; prevTab = false; }
+      if (n.data.indexOf('\t') < 0) { if (n.data) prevTab = false; continue; }
       const frag = document.createDocumentFragment();
       for (const piece of n.data.split(/(\t)/)) {
         if (!piece) continue;
-        if (piece === '\t') { const sp = document.createElement('span'); sp.className = 'ps-tab'; sp.style.marginLeft = '-0.08em'; sp.textContent = '\t'; frag.append(sp); }
-        else frag.append(document.createTextNode(piece));
+        if (piece === '\t') {
+          const sp = document.createElement('span');
+          sp.className = 'ps-tab';
+          if (!prevTab || !everyTab) sp.style.marginLeft = '-0.08em';
+          sp.textContent = '\t';
+          frag.append(sp);
+          prevTab = true;
+        } else { frag.append(document.createTextNode(piece)); prevTab = false; }
       }
       n.replaceWith(frag);
     }
@@ -411,26 +426,73 @@
    * becomes a gap that ends at the next stop, so write-in lines and dot leaders reach as far as they do in Publisher.
    * Needs the text on screen to measure, so it is placed off to the side for a moment.
    */
-  PS.applyTabStops = (content, outer) => {
+  PS.applyTabStops = (content, outer, o) => {
     const paras = content.querySelectorAll('p[data-tabs]');
     if (!paras.length || !document.body) return;
-    const host = outer || content;
+    // the text usually isn't inside its box yet at this point; then it is measured on its own, at the box's inside width
+    const host = outer && outer.contains(content) ? outer : content;
     const parent = host.parentNode, next = host.nextSibling;
     const holder = document.createElement('div');
     holder.style.cssText = 'position:absolute;left:-99999px;top:0;visibility:hidden';
+    if (o && o.w > 0) {
+      const pad = o.padding || [0, 0, 0, 0], cols = Math.max(1, o.columns || 1), inside = o.w - pad[1] - pad[3];
+      const width = host === outer ? o.w : (inside - (cols - 1) * (o.columnGap || 14.4)) / cols;
+      holder.style.width = `${Math.max(1, width)}pt`;
+      if (host === outer) holder.style.height = `${Math.max(1, o.h || 1)}pt`;
+    }
     holder.appendChild(host);
     document.body.appendChild(holder);
     try {
       const origin = content.getBoundingClientRect().left + (parseFloat(getComputedStyle(content).paddingLeft) || 0);
       const scale = content.offsetWidth ? content.getBoundingClientRect().width / content.offsetWidth : 1;
       for (const p of paras) {
-        const stops = p.dataset.tabs.split(',').map(Number).filter(n => n > 0).sort((a, b) => a - b);
-        for (const sp of p.querySelectorAll('.ps-tab')) {
+        // data-tabkinds says how text sits at each stop: l (starts there), r (ends there), c (centred on it), d (decimal point there).
+        // data-tableaders says what fills the gap: . dots, - dashes, _ a line, \u00b7 bullets.
+        const kinds = (p.dataset.tabkinds || '').split(','), leaders = (p.dataset.tableaders || '').split(',');
+        const kindAt = new Map(), leaderAt = new Map();
+        const stops = p.dataset.tabs.split(',').map((v, i) => { const n = Number(v); kindAt.set(n, kinds[i] || 'l'); leaderAt.set(n, leaders[i] || ''); return n; }).filter(n => n > 0).sort((a, b) => a - b);
+        const spans = [...p.querySelectorAll('.ps-tab')];
+        for (let ti = 0; ti < spans.length; ti++) {
+          const sp = spans[ti];
+          const ml = sp.style.marginLeft;   // may be none on the second of two tabs in a row
           sp.style.display = 'inline-block'; sp.style.whiteSpace = 'pre'; sp.style.width = '0px'; sp.style.marginLeft = '0px';
           const x = (sp.getBoundingClientRect().left - origin) / scale / PS.PX_PER_PT;
           const stop = stops.find(t => t > x + 0.5);
-          if (stop == null) { sp.style.display = ''; sp.style.width = ''; sp.style.whiteSpace = ''; sp.style.marginLeft = '-0.08em'; continue; }
-          sp.style.width = (stop - x) + 'pt';
+          if (stop == null) { sp.style.display = ''; sp.style.width = ''; sp.style.whiteSpace = ''; sp.style.marginLeft = ml; continue; }
+          let gap = stop - x;
+          const kind = kindAt.get(stop);
+          if (kind === 'r' || kind === 'c' || kind === 'd') {
+            // how wide the text after this tab is, up to the next tab or the end of the line
+            const range = document.createRange();
+            range.setStartAfter(sp);
+            let end = spans[ti + 1] || null;
+            for (const br of p.querySelectorAll('br')) if ((sp.compareDocumentPosition(br) & 4) && (!end || (br.compareDocumentPosition(end) & 4))) { end = br; break; }
+            if (end) range.setEndBefore(end); else range.setEnd(p, p.childNodes.length);
+            if (kind === 'd') {   // up to the decimal point; a number without one lines up on its last digit
+              const w0 = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+              let n, hit = false;
+              while (!hit && (n = w0.nextNode())) {
+                if (!(sp.compareDocumentPosition(n) & 4) || sp.contains(n)) continue;
+                if (end && !(n.compareDocumentPosition(end) & 4)) break;
+                const m = /\.(?!\s|$)/.exec(n.data);
+                if (m) { range.setEnd(n, m.index); hit = true; }
+              }
+            }
+            const q = range.getBoundingClientRect(), w = q.width / scale / PS.PX_PER_PT;
+            gap = Math.max(0, gap - (kind === 'c' ? w / 2 : w));
+          }
+          sp.style.width = gap + 'pt';
+          const lead = leaderAt.get(stop);
+          if (lead) {
+            // drawn as a repeating background sitting on the baseline, so it never becomes part of the text
+            const img = lead === '.' ? 'radial-gradient(circle at 50% 50%, currentColor 0 .05em, transparent .055em)'
+              : lead === '\u00b7' ? 'radial-gradient(circle at 50% 50%, currentColor 0 .055em, transparent .06em)'
+              : lead === '-' ? 'linear-gradient(90deg, transparent 20%, currentColor 20% 80%, transparent 80%)' : 'linear-gradient(currentColor, currentColor)';
+            const h = lead === '-' || lead === '_' ? '.06em' : '.18em', up = lead === '.' ? '.13em' : lead === '_' ? '.1em' : '.36em';
+            sp.style.lineHeight = '1';
+            sp.style.background = `${img} right bottom ${up} / ${lead === '_' ? '1em' : lead === '-' || lead === '\u00b7' ? '.33em' : '.25em'} ${h} repeat-x`;
+            sp.style.setProperty('-webkit-print-color-adjust', 'exact');
+          }
         }
       }
     } finally {
@@ -470,7 +532,14 @@
         // attributes
         const style = el.getAttribute('style') || '';
         const href = el.tagName === 'A' ? (el.getAttribute('href') || '') : '';
+        // tab stops set by hand in Publisher live on the paragraph; without this they were lost on every import
+        const tabStops = el.getAttribute('data-tabs') || '', tabKinds = el.getAttribute('data-tabkinds') || '', tabLeaders = el.getAttribute('data-tableaders') || '';
         for (const a of Array.from(el.attributes)) el.removeAttribute(a.name);
+        if (/^-?[\d.]+(,-?[\d.]+)*$/.test(tabStops)) {
+          el.setAttribute('data-tabs', tabStops);
+          if (/^[lrcd](,[lrcd])*$/.test(tabKinds)) el.setAttribute('data-tabkinds', tabKinds);
+          if (/^[-._\u00b7]?(,[-._\u00b7]?)*$/.test(tabLeaders) && tabLeaders) el.setAttribute('data-tableaders', tabLeaders);
+        }
         if (href && /^(https?:|mailto:|tel:)/i.test(href.trim())) el.setAttribute('href', href.trim());
         if (style) {
           const tmp = document.createElement('span');
@@ -545,16 +614,26 @@
       if (!e || e.type === 'line' || !e.wrap || e.wrap === 'none') continue;
       // Text boxes whose wrap flag is off still flow around pictures (only other shapes may sit on top of their text)
       if (o.wrapText === false && e.type !== 'image') continue;
+      if (o.everyTab && o.tableCell && e.type !== 'image') continue;   // a number laid over a crossword square leaves its letter alone
       const b = PS.visualBounds(e);
       // Publisher also flows text around pictures sitting behind the box, as long as they are a small part of it
       // (a large shape behind the text is a backdrop, not an obstacle)
       if (i < idx && !(e.type === 'image' && b.w * b.h < 0.5 * aw * ah)) continue;
+      // ...one behind a filled box is covered by it
+      if (o.everyTab && i < idx && o.fill && o.fill !== 'transparent' && o.fill !== 'none') continue;
+      // ...and a faded picture behind the words is a watermark
+      if (o.everyTab && i < idx && e.adjust && ((e.adjust.recolor && e.adjust.recolor.kind === 'washout') || (e.adjust.contrast <= -50 && e.adjust.brightness >= 25))) continue;
       // Like Publisher: a little room at the sides, less above and below, and a sliver of overlap doesn't count
-      const gap = 5, vgap = 2;
-      const x1 = Math.max(ax, b.x - gap), y1 = Math.max(ay, b.y - vgap);
+      const gap = o.everyTab ? 3.4 : 5, vgap = o.everyTab ? 2.88 : 2;   // imported: Publisher's own distance (plus the hair it leaves beside it)
+      const wd = (o.everyTab && e.wrapDist) || [gap, vgap, gap, vgap];
+      const x1 = Math.max(ax, b.x - wd[0]), y1 = Math.max(ay, b.y - wd[1]);
       // An object reaching past the bottom of the text stops just short of it, so it doesn't count as overflow
-      const x2 = Math.min(ax + aw, b.x + b.w + gap), y2 = Math.min(ay + ah - 1, b.y + b.h + vgap);
+      const x2 = Math.min(ax + aw, b.x + b.w + wd[2]), y2 = Math.min(ay + ah - 1, b.y + b.h + wd[3]);
       if (x2 - x1 < 1 || y2 - y1 < 2) continue;
+      // A frame drawn right around the box can't push its words anywhere
+      if (o.everyTab && e.type !== 'image' && x1 <= ax + 0.5 && x2 >= ax + aw - 0.5 && y1 <= ay + 0.5 && y2 >= ay + ah * 0.85) continue;
+      // Boxes that only just touch (two headings set close together) don't push each other's words away
+      if (e.type !== 'image' && (Math.min(ay + ah, b.y + b.h) - Math.max(ay, b.y) < 10 || Math.min(ax + aw, b.x + b.w) - Math.max(ax, b.x) < 10)) continue;
       // Top and Bottom: text stops above the object and carries on below it
       if (e.wrap === 'topBottom') { out.push({ side: 'left', top: y1 - ay, height: y2 - y1, width: aw }); continue; }
       // Tight around an oval: the text follows its curve in thin bands
@@ -579,18 +658,95 @@
         width: full ? aw : (side === 'left' ? x2 - ax : ax + aw - x1),
       });
     }
-    return out.sort((a, b) => a.top - b.top || 0);
+    out.sort((a, b) => a.top - b.top || 0);
+    return o.everyTab ? untangle(out, aw) : out;
   };
+  // Gaps for objects that overlap each other can't simply be floated one after another (the later ones would be shoved down).
+  // They are cut into bands, each band as wide as its widest object on either side.
+  function untangle(ex, aw) {
+    const clash = ex.some((a, i) => ex.some((b, j) => j > i && a.top < b.top + b.height - 0.5 && b.top < a.top + a.height - 0.5 && (a.side === b.side || a.width + b.width > aw - 36)));
+    if (!clash) return ex;
+    const ys = [...new Set(ex.flatMap(e => [PS.round(e.top, 2), PS.round(e.top + e.height, 2)]))].sort((a, b) => a - b), runs = { left: [], right: [] };
+    for (let i = 0; i + 1 < ys.length; i++) {
+      const t = ys[i], b = ys[i + 1], on = ex.filter(e => e.top <= t + 0.02 && e.top + e.height >= b - 0.02);
+      if (b - t < 0.05 || !on.length) continue;
+      const wide = (s) => Math.max(0, ...on.filter(e => e.side === s).map(e => e.width));
+      let l = wide('left'), r = wide('right');
+      if (aw - l - r < 36) { l = aw; r = 0; }
+      for (const [s, wd] of [['left', l], ['right', r]]) {
+        if (!wd) continue;
+        const last = runs[s][runs[s].length - 1];
+        if (last && Math.abs(last.width - wd) < 0.05 && Math.abs(last.top + last.height - t) < 0.05) last.height = b - last.top;
+        else runs[s].push({ side: s, top: t, height: b - t, width: wd });
+      }
+    }
+    // Bands that touch become one stepped shape (a wide float right under a narrower one makes Chromium indent the lines above them)
+    const join = (list, s) => {
+      const groups = [];
+      for (const b of list) { const g = groups[groups.length - 1], l = g && g[g.length - 1]; if (l && Math.abs(l.top + l.height - b.top) < 0.05) g.push(b); else groups.push([b]); }
+      return groups.map(g => {
+        if (g.length === 1) return g[0];
+        const W = Math.max(...g.map(b => b.width)), t0 = g[0].top, x = (w) => (s === 'left' ? w : W - w), pts = [];
+        for (const b of g) pts.push([x(b.width), b.top - t0], [x(b.width), b.top + b.height - t0]);
+        const end = pts[pts.length - 1][1], edge = s === 'left' ? 0 : W;
+        pts.push([edge, end], [edge, 0]);
+        return { side: s, top: t0, height: end, width: W, shape: pts.map(p => `${p[0].toFixed(2)}pt ${p[1].toFixed(2)}pt`).join(', ') };
+      });
+    };
+    return [...join(runs.left, 'left'), ...join(runs.right, 'right')].sort((a, b) => a.top - b.top || 0);
+  }
 
-  function exclusionHtml(ex) {
+  /**
+   * A drop cap is a float, and a float can't start above one that comes before it, so a picture further down the text used
+   * to drag the cap down beside it (and leave the first word without its letter). When there are drop caps, each picture's
+   * gap goes right after the last cap above it instead of at the start. Returns false when there is nothing special to do.
+   */
+  function placeAroundDropCaps(content, exclusions, o) {
+    const caps = [...content.querySelectorAll('span[style*="initial-letter"]')].filter(s => /float:\s*left/.test(s.getAttribute('style') || ''));
+    if (!caps.length || !document.body || content.parentNode) return false;
+    const pad = o.padding || [0, 0, 0, 0], holder = document.createElement('div');
+    holder.style.cssText = `position:absolute;left:-99999px;top:0;visibility:hidden;width:${Math.max(1, o.w - pad[1] - pad[3])}pt`;
+    holder.appendChild(content);
+    document.body.appendChild(holder);
+    try {
+      const z = parseFloat(content.style.zoom) || 1;
+      const topOf = (el) => (el.getBoundingClientRect().top - content.getBoundingClientRect().top) / PS.PX_PER_PT / z;
+      const put = (list, cap, base) => {
+        const t = document.createElement('template');
+        t.innerHTML = exclusionHtml(list.map(e => Object.assign({}, e, { top: Math.max(0, e.top - base) })), cap ? parseFloat(cap.style.height) || 0 : 0);
+        const nodes = [...t.content.childNodes];
+        if (cap) cap.after(...nodes); else content.prepend(...nodes);
+        return nodes;
+      };
+      let left = exclusions.slice().sort((a, b) => a.top - b.top), anchor = null, base = 0;
+      for (const cap of caps) {
+        let nodes = [], mine = [];
+        for (let k = 0; k < 6; k++) {   // each picture above the cap can push the cap further down, past another one
+          // one on the left that starts level with the cap holds the cap over to the right as well
+          const y = topOf(cap), capH = cap.getBoundingClientRect().height / PS.PX_PER_PT / z, next = left.filter(e => e.top <= y + (e.side === 'left' ? capH * 0.8 : 0.5));
+          if (next.length === mine.length) break;
+          nodes.forEach(n => n.remove());
+          mine = next; nodes = put(mine.map(e => (e.top > y ? Object.assign({}, e, { top: y, height: e.height + e.top - y, shape: null }) : e)), anchor, base);
+        }
+        left = left.filter(e => !mine.includes(e));
+        anchor = cap; base = topOf(cap);
+      }
+      if (left.length) put(left, anchor, base);
+      return true;
+    } finally { content.remove(); holder.remove(); }
+  }
+
+  // After a drop cap (capH tall), the spacer for a gap on the left has to start under the cap, or it holds every line over beside it.
+  function exclusionHtml(ex, capH = 0) {
     // A zero-width spacer float pushes each exclusion down to its position. A float can't start above an
     // earlier one, so each spacer starts where the previous exclusion did.
     let floor = 0;
     return ex.map(e => {
-      const gapH = Math.max(0, e.top - floor);
+      const under = capH > 0 && e.side === 'left' && e.top >= capH && floor < capH;
+      const gapH = Math.max(0, e.top - (under ? capH : floor));
       floor = Math.max(floor, e.top);
-      return `<div class="ps-wrap" contenteditable="false" style="float:${e.side};width:0;height:${gapH.toFixed(2)}pt"></div>` +
-        `<div class="ps-wrap" contenteditable="false" style="float:${e.side};clear:${e.side};width:${e.width.toFixed(2)}pt;height:${e.height.toFixed(2)}pt"></div>`;
+      return `<div class="ps-wrap" contenteditable="false" style="float:${e.side};${under ? 'clear:left;' : ''}width:0;height:${gapH.toFixed(2)}pt"></div>` +
+        `<div class="ps-wrap" contenteditable="false" style="float:${e.side};clear:${e.side};width:${e.width.toFixed(2)}pt;height:${e.height.toFixed(2)}pt${e.shape ? `;shape-outside:polygon(${e.shape})` : ''}"></div>`;
     }).join('');
   }
 
@@ -648,7 +804,8 @@
       padding: `${pad[0]}pt ${pad[1]}pt ${pad[2]}pt ${pad[3]}pt`,
       display: 'flex', flexDirection: 'column',
       justifyContent: o.valign === 'middle' ? 'center' : o.valign === 'bottom' ? 'flex-end' : 'flex-start',
-      overflow: 'hidden',      // like Publisher, text that doesn't fit is hidden (the editor marks it)
+      // (an imported box barely taller than its margins still shows its first line, as Publisher does)
+      overflow: o.everyTab && o.h - pad[0] - pad[2] < 8 ? 'visible' : 'hidden',      // like Publisher, text that doesn't fit is hidden (the editor marks it)
       boxSizing: 'border-box',
     });
     const content = document.createElement('div');
@@ -663,7 +820,7 @@
       wordWrap: 'break-word',
       overflowWrap: 'break-word',
       whiteSpace: 'pre-wrap',
-      tabSize: `${o.tabSize || 18}pt`,          // Publisher's default tab stops are every quarter inch
+      tabSize: `${o.tabSize || 18}pt`,          // the default when a text box doesn't say (imported .pub files carry their own: half an inch)
     });
     if (o.hyphenate) { content.style.hyphens = 'auto'; content.lang = 'en'; }
     if (o.textDirection === 'vertical') {
@@ -703,9 +860,9 @@
       if (any && max > 0 && max < f.size) { p.style.fontSize = max + 'pt'; blocksSized++; }
     });
     if (blocksSeen && blocksSized === blocksSeen) content.style.minHeight = '0';
-    PS.fixTabs(content);
-    PS.applyTabStops(content, outer);
-    if (exclusions && exclusions.length) {
+    PS.fixTabs(content, !!o.everyTab);
+    PS.applyTabStops(content, outer, o);
+    if (exclusions && exclusions.length && !(o.everyTab && placeAroundDropCaps(content, exclusions, o))) {
       const wrap = document.createElement('div');
       wrap.className = 'ps-wrap-holder';
       wrap.innerHTML = exclusionHtml(exclusions);
@@ -825,6 +982,11 @@
       const d = PS.shapePath(o.kind, o.w, o.h, o);
       const paint = window.PSFX ? PSFX.shapePaint(o, doc) : { defs: '', fill: o.fill || 'none' };
       if (o.kind === 'wordart' && o.wordArt) {
+        // Imported since 1.0.20 (v 2): drawn in its real shape. Documents saved before that keep the drawing they were laid out with.
+        if (o.wordArt.v >= 2 && window.WordArt && !(o.wordArt.preset >= 142 && o.wordArt.preset <= 147)) {
+          const art = WordArt.svg(o);
+          if (art) { el.innerHTML = art; return el; }
+        }
         const wa = o.wordArt, t = String(wa.text).replace(/&/g, '&amp;').replace(/</g, '&lt;'), id = 'wa' + String(o.id).replace(/[^a-z0-9]/gi, '');
         const rx = o.w / 2, ry = o.h / 2, cx = rx, cy = ry, ff = (wa.font || 'Arial').replace(/"/g, '');
         const kind = wa.preset;
@@ -857,6 +1019,17 @@
       if (o.stroke && o.strokeWidth) {
         el.style.outline = `${o.strokeWidth}pt ${/dash/.test(o.dash || '') ? 'dashed' : /dot/.test(o.dash || '') ? 'dotted' : 'solid'} ${o.stroke}`;
         el.style.outlineOffset = `-${o.strokeWidth}pt`;
+        const bands = o.everyTab && o.compound && { double: [[0, 1 / 3], [2 / 3, 1 / 3]], thinThick: [[0, 0.2], [0.4, 0.6]], thickThin: [[0, 0.6], [0.8, 0.2]], triple: [[0, 1 / 6], [1 / 3, 1 / 3], [5 / 6, 1 / 6]] }[o.compound];
+        if (bands) {   // imported double / triple borders, centred on the box's edge like Publisher's
+          el.style.outline = 'none';
+          const w = o.strokeWidth, f = o.effects && o.effects.shadow && o.effects.shadow.shapeOnly ? o.effects.shadow : null;
+          const ring = (c, dx, dy) => bands.map(([a, k]) => { const i = (a + k / 2 - 0.5) * w; return `<rect x="${i + dx}" y="${i + dy}" width="${Math.max(0, o.w - 2 * i)}" height="${Math.max(0, o.h - 2 * i)}" fill="none" stroke="${c}" stroke-width="${k * w}"/>`; }).join('');
+          const bd = document.createElement('div');
+          bd.className = 'ps-compound';
+          bd.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:visible';
+          bd.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 ${o.w} ${o.h}" preserveAspectRatio="none" style="overflow:visible;display:block">${f ? `<g opacity="${f.opacity ?? 1}">${ring(f.color, f.x, f.y)}</g>` : ''}${ring(o.stroke, 0, 0)}</svg>`;
+          el.appendChild(bd);
+        }
       }
       if (o.borders) {   // table cells: each side has its own line, centred on the cell's edge. A shared edge is drawn once
         // (by the cell to its right / below), so thin lines aren't painted twice and darkened
@@ -1195,7 +1368,7 @@
     if (r.allCaps) st.push('text-transform: uppercase');
     if (r.smallCaps) st.push('font-variant: small-caps');
     if (r.script) st.push(`vertical-align: ${r.script === 'sub' ? 'sub' : 'super'}; line-height: 0`);
-    if (r.color) st.push(`color: ${r.color}`);
+    if (r.color) st.push(`color: ${r.alpha > 0 && r.alpha < 1 && /^#[0-9a-f]{6}$/i.test(r.color) ? `rgba(${parseInt(r.color.slice(1, 3), 16)}, ${parseInt(r.color.slice(3, 5), 16)}, ${parseInt(r.color.slice(5, 7), 16)}, ${r.alpha})` : r.color}`);
     if (r.strike) st.push(r.underline ? 'text-decoration-line: underline line-through' : 'text-decoration-line: line-through');
     if (r.tracking) st.push(`letter-spacing: ${r.tracking}pt`);
     if (r.effect && PS.TEXT_EFFECTS[r.effect]) st.push(PS.TEXT_EFFECTS[r.effect]);
@@ -1217,7 +1390,7 @@
   const dropCapHtml = (letters, r, dc, bodySize) => {
     const lh = bodySize * 1.15, lines = dc.lines;
     const fs = PS.round((lh * (lines - 1) + bodySize * 0.7) / 0.7, 1);
-    const dr = Object.assign({}, r, dc.font ? { font: dc.font } : {}, { script: null, size: fs, underline: false });
+    const dr = Object.assign({}, r, dc.font ? { font: dc.font } : {}, dc.color ? { color: dc.color } : {}, dc.bold != null ? { bold: dc.bold, italic: dc.italic } : {}, { script: null, size: fs, underline: false });
     return `<span style="${runCss(dr)}; float: left; line-height: ${PS.round(lh * lines, 1)}pt; height: ${PS.round(lh * lines, 1)}pt; margin-right: 2pt; initial-letter: ${lines}">${PS.escapeHtml(letters)}</span>`;
   };
 
@@ -1279,7 +1452,7 @@
         const txt = PS.escapeHtml(text).replace(/\u000b|\n/g, '<br>');
         inner += `<span style="${runCssP(r)}">${txt}</span>`;
       }
-      out.push(`<p${ps.length ? ` style="${ps.join('; ')}"` : ''}${p.tabs && p.tabs.length && /\t/.test(inner) ? ` data-tabs="${p.tabs.join(',')}"` : ''}>${inner || '<br>'}</p>`);
+      out.push(`<p${ps.length ? ` style="${ps.join('; ')}"` : ''}${p.tabs && p.tabs.length && /\t/.test(inner) ? ` data-tabs="${p.tabs.join(',')}"${p.tabKinds && p.tabKinds.some(k => k !== 'l') ? ` data-tabkinds="${p.tabKinds.join(',')}"` : ''}${p.tabLeaders ? ` data-tableaders="${p.tabLeaders.join(',')}"` : ''}` : ''}>${inner || '<br>'}</p>`);
     }
     return out.join('') || '<p><br></p>';
   };
